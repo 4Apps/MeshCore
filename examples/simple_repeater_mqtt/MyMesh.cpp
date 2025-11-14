@@ -76,26 +76,122 @@
     #define MQTT_DEFAULT_CLIENT_ID "heltec-v4-mqtt-repeater"
   #endif
 
-  #ifndef MQTT_CLI_TOPIC_DOWN_BASE
-    #define MQTT_CLI_TOPIC_DOWN_BASE "mesh/cli/down"
+  #ifndef MQTT_DEFAULT_TOPIC_CLI_DOWN
+    #define MQTT_DEFAULT_TOPIC_CLI_DOWN "mesh/cli/down"
   #endif
-  #ifndef MQTT_CLI_TOPIC_UP_BASE
-    #define MQTT_CLI_TOPIC_UP_BASE   "mesh/cli/up"
+  #ifndef MQTT_DEFAULT_TOPIC_CLI_UP
+    #define MQTT_DEFAULT_TOPIC_CLI_UP   "mesh/cli/up"
   #endif
 
-  #ifndef MQTT_BACKBONE_TOPIC
-    #define MQTT_BACKBONE_TOPIC "mesh/backbone/raw"
+  #ifndef MQTT_DEFAULT_TOPIC_BACKBONE
+    #define MQTT_DEFAULT_TOPIC_BACKBONE "mesh/backbone/raw"
   #endif
 
   bool _backbone_ingress = false;
 
   // Trampoline to convert C callback into MyMesh::onMqttMessage
-  static MyMesh* g_mqtt_owner = nullptr;
+  static MyMesh* _g_mqtt_owner = nullptr;
   static void mqttCallbackTrampoline(char* topic, uint8_t* payload, unsigned int length) {
-    if (g_mqtt_owner) {
-      g_mqtt_owner->onMqttMessage(topic, payload, length);
+    if (_g_mqtt_owner) {
+      _g_mqtt_owner->onMqttMessage(topic, payload, length);
     }
   }
+#endif
+
+
+#ifdef WITH_MQTT_BRIDGE
+void MyMesh::addHexIdToTopic(char* dest, const char* base_topic) {
+  strcpy(dest, base_topic);
+  strcat(dest, "/");
+  char hex_id[9];
+  mesh::Utils::toHex(hex_id, self_id.pub_key, 4);  // 8 chars
+  hex_id[8] = 0;
+  strcat(dest, hex_id);
+}
+
+void MyMesh::loadConfig() {
+  if (!_fs) {
+    MESH_DEBUG_PRINTLN("mqtt_cfg: FS not set");
+    return;
+  }
+
+  if (!_fs->exists("/mqtt_cfg")) {
+    // No file yet → keep defaults you set earlier.
+    return;
+  }
+
+#if defined(RP2040_PLATFORM)
+  File f = _fs->open("/mqtt_cfg", "r");
+#else
+  File f = _fs->open("/mqtt_cfg");
+#endif
+  if (!f) {
+    MESH_DEBUG_PRINTLN("mqtt_cfg: open failed");
+    return;
+  }
+
+  size_t sz = f.size();
+  if (sz == 0) {
+    f.close();
+    return;
+  }
+
+  if (sz >= sizeof(MqttConfig)) {
+    // File was written with current struct size → overwrite all
+    f.read((uint8_t*)&_mqtt_cfg, sizeof(MqttConfig));
+  } else {
+    // Old / smaller struct → overwrite only the first part, keep rest as defaults
+    f.read((uint8_t*)&_mqtt_cfg, sz);
+  }
+
+  f.close();
+
+  // Sanity & null-termination
+  if (_mqtt_cfg.port == 0) _mqtt_cfg.port = MQTT_DEFAULT_PORT;
+
+  _mqtt_cfg.host[sizeof(_mqtt_cfg.host) - 1] = '\0';
+  _mqtt_cfg.user[sizeof(_mqtt_cfg.user) - 1] = '\0';
+  _mqtt_cfg.pass[sizeof(_mqtt_cfg.pass) - 1] = '\0';
+  _mqtt_cfg.client_id[sizeof(_mqtt_cfg.client_id) - 1] = '\0';
+  _mqtt_cfg.topic_cli_down[sizeof(_mqtt_cfg.topic_cli_down) - 1] = '\0';
+  _mqtt_cfg.topic_cli_up[sizeof(_mqtt_cfg.topic_cli_up) - 1] = '\0';
+  _mqtt_cfg.topic_backbone[sizeof(_mqtt_cfg.topic_backbone) - 1] = '\0';
+}
+
+void MyMesh::saveConfig() {
+  if (!_fs) {
+    MESH_DEBUG_PRINTLN("mqtt_cfg: FS not set");
+    return;
+  }
+
+#if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+  _fs->remove("/mqtt_cfg");
+  File f = _fs->open("/mqtt_cfg", FILE_O_WRITE);
+#elif defined(RP2040_PLATFORM)
+  File f = _fs->open("/mqtt_cfg", "w");
+#else
+  File f = _fs->open("/mqtt_cfg", "w", true);
+#endif
+
+  if (!f) {
+    MESH_DEBUG_PRINTLN("mqtt_cfg: save failed (open)");
+    return;
+  }
+
+  // Clamp / sanity
+  if (_mqtt_cfg.port == 0) _mqtt_cfg.port = MQTT_DEFAULT_PORT;
+
+  _mqtt_cfg.host[sizeof(_mqtt_cfg.host) - 1] = '\0';
+  _mqtt_cfg.user[sizeof(_mqtt_cfg.user) - 1] = '\0';
+  _mqtt_cfg.pass[sizeof(_mqtt_cfg.pass) - 1] = '\0';
+  _mqtt_cfg.client_id[sizeof(_mqtt_cfg.client_id) - 1] = '\0';
+  _mqtt_cfg.topic_cli_down[sizeof(_mqtt_cfg.topic_cli_down) - 1] = '\0';
+  _mqtt_cfg.topic_cli_up[sizeof(_mqtt_cfg.topic_cli_up) - 1] = '\0';
+  _mqtt_cfg.topic_backbone[sizeof(_mqtt_cfg.topic_backbone) - 1] = '\0';
+
+  f.write((uint8_t*)&_mqtt_cfg, sizeof(MqttConfig));
+  f.close();
+}
 #endif
 
 void MyMesh::putNeighbour(const mesh::Identity &id, uint32_t timestamp, float snr) {
@@ -767,14 +863,17 @@ MyMesh::MyMesh(mesh::MainBoard &board, mesh::Radio &radio, mesh::MillisecondCloc
 
   // MQTT defaults
 #ifdef WITH_MQTT_BRIDGE
-  _mqtt_cfg.host      = MQTT_DEFAULT_HOST;
+  _mqtt_cfg.enabled   = 1;
+  StrHelper::strncpy(_mqtt_cfg.host, MQTT_DEFAULT_HOST, sizeof(_mqtt_cfg.host));
   _mqtt_cfg.port      = MQTT_DEFAULT_PORT;
-  _mqtt_cfg.username  = MQTT_DEFAULT_USERNAME;
-  _mqtt_cfg.password  = MQTT_DEFAULT_PASSWORD;
-  _mqtt_cfg.client_id = MQTT_DEFAULT_CLIENT_ID;
+  StrHelper::strncpy(_mqtt_cfg.user, MQTT_DEFAULT_USERNAME, sizeof(_mqtt_cfg.user));
+  StrHelper::strncpy(_mqtt_cfg.pass, MQTT_DEFAULT_PASSWORD, sizeof(_mqtt_cfg.pass));
+  StrHelper::strncpy(_mqtt_cfg.client_id, MQTT_DEFAULT_CLIENT_ID, sizeof(_mqtt_cfg.client_id));
+  StrHelper::strncpy(_mqtt_cfg.topic_cli_down, MQTT_DEFAULT_TOPIC_CLI_DOWN, sizeof(_mqtt_cfg.topic_cli_down));
+  StrHelper::strncpy(_mqtt_cfg.topic_cli_up, MQTT_DEFAULT_TOPIC_CLI_UP, sizeof(_mqtt_cfg.topic_cli_up));
+  StrHelper::strncpy(_mqtt_cfg.topic_backbone, MQTT_DEFAULT_TOPIC_BACKBONE, sizeof(_mqtt_cfg.topic_backbone));
   _mqtt_last_connect_attempt = 0;
-
-  g_mqtt_owner = this;
+  _g_mqtt_owner = this;
 #endif
 }
 
@@ -795,14 +894,9 @@ void MyMesh::begin(FILESYSTEM *fs) {
 
 // MQTT
 #ifdef WITH_MQTT_BRIDGE
-  // Build per-node MQTT CLI topics using first 4 bytes of pubkey as hex
-  char hex_id[9];
-  mesh::Utils::toHex(hex_id, self_id.pub_key, 4);  // 8 chars
-  hex_id[8] = 0;
-
-  _mqtt_topic_cli_down = String(MQTT_CLI_TOPIC_DOWN_BASE) + "/" + hex_id;
-  _mqtt_topic_cli_up   = String(MQTT_CLI_TOPIC_UP_BASE)   + "/" + hex_id;
-  _mqtt_topic_backbone = MQTT_BACKBONE_TOPIC;
+  loadConfig();
+  addHexIdToTopic(_mqtt_topic_cli_down, _mqtt_cfg.topic_cli_down);
+  addHexIdToTopic(_mqtt_topic_cli_up, _mqtt_cfg.topic_cli_up);
 #endif
 
   radio_set_params(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
@@ -972,6 +1066,147 @@ void MyMesh::clearStats() {
   ((SimpleMeshTables *)getTables())->resetStats();
 }
 
+#ifdef WITH_MQTT_BRIDGE
+bool MyMesh::handleMqttCommand(uint32_t sender_timestamp, char *command, char *reply) {
+  const char *parts[6];
+  int n = mesh::Utils::parseTextParts(command, parts, 6, ' ');
+
+  if (n == 0 || strcmp(parts[0], "mqtt") != 0) {
+    return false;  // not for us
+  }
+
+  // Just "mqtt" or "mqtt show" → summary
+  if (n == 1 || (n >= 2 && strcmp(parts[1], "show") == 0)) {
+    // Short, single-line summary to keep reply small
+    // (you can also dump more detail to Serial if sender_timestamp == 0)
+    sprintf(reply,
+            "mqtt %s %s:%u cli_dn=%s cli_up=%s bb=%s",
+            _mqtt_cfg.enabled ? "on" : "off",
+            _mqtt_cfg.host,
+            (unsigned)_mqtt_cfg.port,
+            _mqtt_cfg.topic_cli_down,
+            _mqtt_cfg.topic_cli_up,
+            _mqtt_cfg.topic_backbone);
+
+    if (sender_timestamp == 0) {
+      // For USB CLI we can be more verbose
+      Serial.println("MQTT config:");
+      Serial.printf("  enabled: %s\n", _mqtt_cfg.enabled ? "on" : "off");
+      Serial.printf("  host   : %s:%u\n", _mqtt_cfg.host, (unsigned)_mqtt_cfg.port);
+      Serial.printf("  user   : %s\n", _mqtt_cfg.user);
+      Serial.printf("  client : %s\n", _mqtt_cfg.client_id);
+      Serial.printf("  base topics:\n");
+      Serial.printf("    cli_down : %s\n", _mqtt_cfg.topic_cli_down);
+      Serial.printf("    cli_up   : %s\n", _mqtt_cfg.topic_cli_up);
+      Serial.printf("    backbone : %s\n", _mqtt_cfg.topic_backbone);
+
+      Serial.println("  effective topics:");
+      Serial.printf("    cli_down_full : %s\n", _mqtt_topic_cli_down);
+      Serial.printf("    cli_up_full   : %s\n", _mqtt_topic_cli_up);
+    }
+
+    return true;
+  }
+
+  // "mqtt enable on|off"
+  if (strcmp(parts[1], "enable") == 0 && n >= 3) {
+    if (strcmp(parts[2], "on") == 0) {
+      _mqtt_cfg.enabled = 1;
+    } else if (strcmp(parts[2], "off") == 0) {
+      _mqtt_cfg.enabled = 0;
+    } else {
+      strcpy(reply, "Err - use 'on' or 'off'");
+      return true;
+    }
+    saveConfig();
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  // "mqtt host <hostname>"
+  if (strcmp(parts[1], "host") == 0 && n >= 3) {
+    StrHelper::strncpy(_mqtt_cfg.host, parts[2], sizeof(_mqtt_cfg.host));
+    saveConfig();
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  // "mqtt port <number>"
+  if (strcmp(parts[1], "port") == 0 && n >= 3) {
+    int p = atoi(parts[2]);
+    if (p <= 0 || p > 65535) {
+      strcpy(reply, "Err - bad port");
+      return true;
+    }
+    _mqtt_cfg.port = (uint16_t)p;
+    saveConfig();
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  // "mqtt user <username>"
+  if (strcmp(parts[1], "user") == 0 && n >= 3) {
+    StrHelper::strncpy(_mqtt_cfg.user, parts[2], sizeof(_mqtt_cfg.user));
+    saveConfig();
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  // "mqtt pass <password>"
+  if (strcmp(parts[1], "pass") == 0 && n >= 3) {
+    StrHelper::strncpy(_mqtt_cfg.pass, parts[2], sizeof(_mqtt_cfg.pass));
+    saveConfig();
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  // "mqtt client <client_id>"
+  if (strcmp(parts[1], "client") == 0 && n >= 3) {
+    StrHelper::strncpy(_mqtt_cfg.client_id, parts[2], sizeof(_mqtt_cfg.client_id));
+    saveConfig();
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  // "mqtt topic cli_down <topic>"
+  if (strcmp(parts[1], "topic") == 0 && n >= 4) {
+    if (strcmp(parts[2], "cli_down") == 0) {
+      StrHelper::strncpy(_mqtt_cfg.topic_cli_down, parts[3], sizeof(_mqtt_cfg.topic_cli_down));
+      saveConfig();
+      addHexIdToTopic(_mqtt_topic_cli_down, _mqtt_cfg.topic_cli_down);
+      strcpy(reply, "OK");
+      return true;
+    } else if (strcmp(parts[2], "cli_up") == 0) {
+      StrHelper::strncpy(_mqtt_cfg.topic_cli_up, parts[3], sizeof(_mqtt_cfg.topic_cli_up));
+      saveConfig();
+      addHexIdToTopic(_mqtt_topic_cli_up, _mqtt_cfg.topic_cli_up);
+      strcpy(reply, "OK");
+      return true;
+    } else if (strcmp(parts[2], "backbone") == 0) {
+      StrHelper::strncpy(_mqtt_cfg.topic_backbone, parts[3], sizeof(_mqtt_cfg.topic_backbone));
+      saveConfig();
+      strcpy(reply, "OK");
+      return true;
+    } else {
+      strcpy(reply, "Err - topic cli_down|cli_up|backbone");
+      return true;
+    }
+  }
+
+  // "mqtt reload" to re-read from FS
+  if (strcmp(parts[1], "reload") == 0) {
+    loadConfig();
+    addHexIdToTopic(_mqtt_topic_cli_down, _mqtt_cfg.topic_cli_down);
+    addHexIdToTopic(_mqtt_topic_cli_up, _mqtt_cfg.topic_cli_up);
+    strcpy(reply, "OK");
+    return true;
+  }
+
+  strcpy(reply, "Err - mqtt ??");
+  return true;
+}
+#endif
+
 void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply) {
   if (region_load_active) {
     if (StrHelper::isBlank(command)) {  // empty/blank line, signal to terminate 'load' operation
@@ -1131,6 +1366,10 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
     } else {
       strcpy(reply, "Err - ??");
     }
+  } else if (memcmp(command, "mqtt", 4) == 0) {
+#ifdef WITH_MQTT_BRIDGE
+    handleMqttCommand(sender_timestamp, command, reply); // MQTT commands
+#endif
   } else{
     _cli.handleCommand(sender_timestamp, command, reply);  // common CLI commands
   }
@@ -1184,13 +1423,13 @@ void MyMesh::loop() {
         _mqtt_last_connect_attempt = now_ms;
 
         // make sure server config is up-to-date (in case host/port changed)
-        _mqtt->setServer(_mqtt_cfg.host.c_str(), _mqtt_cfg.port);
+        _mqtt->setServer(_mqtt_cfg.host, _mqtt_cfg.port);
 
         // basic blocking connect; you can refine later
         bool ok = _mqtt->connect(
-          _mqtt_cfg.client_id.c_str(),
-          _mqtt_cfg.username.c_str(),
-          _mqtt_cfg.password.c_str()
+          _mqtt_cfg.client_id,
+          _mqtt_cfg.user,
+          _mqtt_cfg.pass
         );
 
 #if MESH_DEBUG
@@ -1202,8 +1441,8 @@ void MyMesh::loop() {
         }
 #endif
 
-        if (ok && _mqtt_topic_cli_down.length() > 0) {
-          _mqtt->subscribe(_mqtt_topic_cli_down.c_str());
+        if (ok) {
+          _mqtt->subscribe(_mqtt_topic_cli_down);
 #if MESH_DEBUG
           Serial.print("[MQTT] subscribed to ");
           Serial.println(_mqtt_topic_cli_down);
@@ -1230,7 +1469,7 @@ void MyMesh::attachMqttClient(PubSubClient* client) {
   _mqtt_last_connect_attempt = 0;
 
   if (_mqtt) {
-    _mqtt->setServer(_mqtt_cfg.host.c_str(), _mqtt_cfg.port);
+    _mqtt->setServer(_mqtt_cfg.host, _mqtt_cfg.port);
     _mqtt->setCallback(mqttCallbackTrampoline);
   }
 }
@@ -1239,8 +1478,7 @@ void MyMesh::onMqttMessage(const char* topic, const uint8_t* payload, unsigned i
   if (!_mqtt) return;
 
   // 1) Backbone raw packet bridge
-  if (_mqtt_topic_backbone.length() > 0 &&
-      strcmp(topic, _mqtt_topic_backbone.c_str()) == 0) {
+  if (strcmp(topic, _mqtt_cfg.topic_backbone) == 0) {
 
     if (length < 1 + 8) return;  // too short
 
@@ -1289,8 +1527,7 @@ void MyMesh::onMqttMessage(const char* topic, const uint8_t* payload, unsigned i
   }
 
   // 2) CLI over MQTT
-  if (_mqtt_topic_cli_down.length() > 0 &&
-      strcmp(topic, _mqtt_topic_cli_down.c_str()) == 0) {
+  if (strcmp(topic, _mqtt_topic_cli_down) == 0) {
 
     char cmd[160];
     unsigned int len = min(length, (unsigned int)(sizeof(cmd) - 1));
@@ -1305,8 +1542,8 @@ void MyMesh::onMqttMessage(const char* topic, const uint8_t* payload, unsigned i
     char reply[160];
     handleCommand(0, cmd, reply);
 
-    if (reply[0] && _mqtt_topic_cli_up.length() > 0) {
-      _mqtt->publish(_mqtt_topic_cli_up.c_str(), reply);
+    if (reply[0]) {
+      _mqtt->publish(_mqtt_topic_cli_up, reply);
 #if MESH_DEBUG
       Serial.print("[MQTT] CLI reply -> ");
       Serial.print(_mqtt_topic_cli_up);
@@ -1321,7 +1558,6 @@ void MyMesh::onMqttMessage(const char* topic, const uint8_t* payload, unsigned i
 
 void MyMesh::publishMeshPacket(mesh::Packet* pkt) {
   if (!_mqtt || !_mqtt->connected()) return;
-  if (_mqtt_topic_backbone.length() == 0) return;
 
   // Serialize mesh::Packet to a temporary buffer
   uint8_t buf[256];
@@ -1345,6 +1581,6 @@ void MyMesh::publishMeshPacket(mesh::Packet* pkt) {
   memcpy(&frame[1 + 8], buf, packet_len);
   int frame_len = 1 + 8 + packet_len;
 
-  _mqtt->publish(_mqtt_topic_backbone.c_str(), frame, frame_len);
+  _mqtt->publish(_mqtt_cfg.topic_backbone, frame, frame_len);
 }
 #endif

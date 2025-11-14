@@ -41,11 +41,17 @@
 class PubSubClient;
 
 struct MqttConfig {
-  String   host;
+  uint8_t  enabled;
+
+  char     host[64];
   uint16_t port;
-  String   username;
-  String   password;
-  String   client_id;
+  char     user[32];
+  char     pass[32];
+  char     client_id[32];
+
+  char     topic_cli_down[32];
+  char     topic_cli_up[32];
+  char     topic_backbone[32];
 };
 #endif
 
@@ -132,10 +138,13 @@ class MyMesh : public mesh::Mesh, public CommonCLICallbacks {
   MqttConfig    _mqtt_cfg;
   unsigned long _mqtt_last_connect_attempt = 0;
 
-  String        _mqtt_topic_cli_down;
-  String        _mqtt_topic_cli_up;
-  String        _mqtt_topic_backbone;
+  char        _mqtt_topic_cli_down[64];
+  char        _mqtt_topic_cli_up[64];
 
+  void addHexIdToTopic(char* dest, const char* base_topic);
+  void loadConfig();
+  void saveConfig();
+  bool handleMqttCommand(uint32_t sender_timestamp, char *command, char *reply);
   void publishMeshPacket(mesh::Packet* pkt);
 #endif
 
